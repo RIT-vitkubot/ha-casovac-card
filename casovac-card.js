@@ -14,6 +14,11 @@
  * action_entity: input_select.xxx
  * name: Časovač            (volitelné)
  * max_hours: 23            (volitelné)
+ * subject: Zásuvka         (volitelné – "Zásuvka se vypne v …")
+ * level_entity: input_select.xxx  (volitelné – na jaký stupeň zapnout;
+ *                                   volby = stupně, např. "1".."4")
+ * default_level: "1"       (volitelné – předvolený stupeň)
+ * Entita je "zapnutá", když má stav "on" nebo číslo > 0 (např. stupeň ventilátoru).
  */
 const ITEM_H = 44;      // výška jedné položky na kole (px)
 const VISIBLE = 5;      // kolik položek je vidět (liché)
@@ -100,7 +105,7 @@ class CasovacCard extends HTMLElement {
   setConfig(config) {
     if (!config.entity || !config.timer || !config.action_entity)
       throw new Error("casovac-card: vyplň entity, timer a action_entity");
-    this._config = { name: "Časovač", max_hours: 23, ...config };
+    this._config = { name: "Časovač", max_hours: 23, subject: "Zásuvka", ...config };
     this._built = false;
   }
   static getStubConfig() { return { entity: "", timer: "", action_entity: "" }; }
@@ -146,6 +151,10 @@ class CasovacCard extends HTMLElement {
             <button data-a="zapnout"><ha-icon icon="mdi:power"></ha-icon>Zapnout</button>
             <button data-a="vypnout"><ha-icon icon="mdi:power-off"></ha-icon>Vypnout</button>
           </div>
+          <div class="levels-wrap">
+            <div class="sub">na stupeň</div>
+            <div class="levels"></div>
+          </div>
           <div class="sub">za</div>
           <div class="wheels"><div class="band"></div></div>
           <div class="preview"></div>
@@ -187,7 +196,8 @@ class CasovacCard extends HTMLElement {
     if (t.state === "active" && t.attributes.finishes_at) left = (new Date(t.attributes.finishes_at) - Date.now()) / 1000;
     else left = CasovacCard._parseDur(t.attributes.remaining);
     const act = this._hass.states[this._config.action_entity]?.state || "vypnout";
-    return { left: Math.max(0, left), act, paused: t.state === "paused", finishes: t.attributes.finishes_at };
+    const lvl = this._config.level_entity ? this._hass.states[this._config.level_entity]?.state : null;
+    return { left: Math.max(0, left), act, lvl, paused: t.state === "paused", finishes: t.attributes.finishes_at };
   }
   static _parseDur(s) {
     if (!s) return 0;
@@ -211,7 +221,7 @@ class CasovacCard extends HTMLElement {
     const st = root.querySelector(".state");
     const tile = root.querySelector(".tile");
     if (info) {
-      const verb = info.act === "zapnout" ? "Zapne" : "Vypne";
+      const verb = info.act === "zapnout" ? (info.lvl ? `Zapne na ${info.lvl}` : "Zapne") : "Vypne";
       st.textContent = `${verb} za ${CasovacCard._fmtLeft(info.left)}${info.paused ? " (pozastaveno)" : ""}`;
       tile.classList.add("on");
       tile.classList.toggle("act-on", info.act === "zapnout");
@@ -227,7 +237,7 @@ class CasovacCard extends HTMLElement {
     const r = root.querySelector(".running");
     root.querySelector(".cancel").style.display = info ? "" : "none";
     if (info) {
-      const verb = info.act === "zapnout" ? "zapne" : "vypne";
+      const verb = info.act === "zapnout" ? (info.lvl ? `zapne na stupeň ${info.lvl}` : "zapne") : "vypne";
       const at = info.finishes ? ` (v ${CasovacCard._clock(new Date(info.finishes))})` : "";
       r.innerHTML = `<ha-icon icon="mdi:timer-sand"></ha-icon> Běží: ${verb} se za <b>${CasovacCard._fmtLeft(info.left)}</b>${at}`;
       r.style.display = "";
@@ -237,6 +247,18 @@ class CasovacCard extends HTMLElement {
   _setAction(a) {
     this._action = a;
     this.shadowRoot.querySelectorAll(".seg button").forEach((b) => b.classList.toggle("sel", b.dataset.a === a));
+    this.shadowRoot.querySelector(".levels-wrap").style.display = (a === "zapnout" && this._levelOpts().length) ? "" : "none";
+    this._preview();
+  }
+
+  _levelOpts() {
+    const le = this._config.level_entity && this._hass.states[this._config.level_entity];
+    return le ? le.attributes.options || [] : [];
+  }
+
+  _setLevel(l) {
+    this._level = String(l);
+    this.shadowRoot.querySelectorAll(".levels button").forEach((b) => b.classList.toggle("sel", b.dataset.l === this._level));
     this._preview();
   }
 
@@ -248,8 +270,9 @@ class CasovacCard extends HTMLElement {
     if (!h && !m) { p.textContent = "Nastav čas otočením kol"; start.disabled = true; return; }
     start.disabled = false;
     const at = new Date(Date.now() + (h * 60 + m) * 60000);
-    const verb = this._action === "zapnout" ? "zapne" : "vypne";
-    p.innerHTML = `Zásuvka se ${verb} v <b>${CasovacCard._clock(at)}</b>`;
+    const lv = this._levelOpts().length ? ` na stupeň ${this._level}` : "";
+    const verb = this._action === "zapnout" ? `zapne${lv}` : "vypne";
+    p.innerHTML = `${this._config.subject} se ${verb} v <b>${CasovacCard._clock(at)}</b>`;
   }
 
   _open() {
@@ -257,8 +280,22 @@ class CasovacCard extends HTMLElement {
     root.querySelector(".dlg-title").textContent = this._config.name;
     const sw = this._hass.states[this._config.entity];
     const info = this._timerInfo();
+    const opts = this._levelOpts();
+    const lw = root.querySelector(".levels");
+    lw.textContent = "";
+    for (const o of opts) {
+      const b = document.createElement("button");
+      b.dataset.l = o; b.textContent = o;
+      b.addEventListener("click", () => this._setLevel(o));
+      lw.appendChild(b);
+    }
+    if (opts.length) {
+      const def = String(this._config.default_level ?? opts[0]);
+      this._setLevel(info && info.act === "zapnout" && info.lvl ? info.lvl : (opts.includes(def) ? def : opts[0]));
+    }
     // výchozí akce: opak aktuálního stavu (zapnuto → nabídni vypnutí)
-    this._setAction(info ? info.act : (sw && sw.state === "on" ? "vypnout" : "zapnout"));
+    const isOn = sw && (sw.state === "on" || Number(sw.state) > 0);
+    this._setAction(info ? info.act : (isOn ? "vypnout" : "zapnout"));
     this._dlg.showModal();
     const total = info ? Math.round(info.left / 60) : 30;
     this._wh.value = Math.min(Math.floor(total / 60), this._config.max_hours);
@@ -273,6 +310,8 @@ class CasovacCard extends HTMLElement {
     const c = this._config;
     try {
       await this._hass.callService("input_select", "select_option", { entity_id: c.action_entity, option: this._action });
+      if (c.level_entity && this._level && this._action === "zapnout")
+        await this._hass.callService("input_select", "select_option", { entity_id: c.level_entity, option: this._level });
       await this._hass.callService("timer", "start", {
         entity_id: c.timer,
         duration: `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:00`,
@@ -321,6 +360,11 @@ CasovacCard.styles = `
     font-weight: 500; color: var(--secondary-text-color); --mdc-icon-size: 18px; transition: background .15s; }
   .seg button.sel[data-a=zapnout] { background: var(--green-color, #4caf50); color: #fff; }
   .seg button.sel[data-a=vypnout] { background: var(--red-color, #f44336); color: #fff; }
+  .levels-wrap { display: flex; flex-direction: column; gap: 10px; }
+  .levels { display: flex; justify-content: center; gap: 8px; }
+  .levels button { width: 48px; height: 40px; border-radius: 12px; font-size: 17px; font-weight: 600;
+    background: var(--secondary-background-color, #eee); color: var(--secondary-text-color); }
+  .levels button.sel { background: var(--cyan-color, #00bcd4); color: #fff; }
   .sub { text-align: center; font-size: 13px; color: var(--secondary-text-color); margin-bottom: -6px; }
   .wheels { position: relative; display: flex; justify-content: center; gap: 18px; height: ${ITEM_H * VISIBLE}px;
     -webkit-mask-image: linear-gradient(transparent, #000 28%, #000 72%, transparent);
